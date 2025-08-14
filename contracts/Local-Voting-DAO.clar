@@ -9,6 +9,8 @@
 (define-constant ERR-PROPOSAL-EXECUTED (err u107))
 (define-constant ERR-INSUFFICIENT-VOTES (err u108))
 (define-constant ERR-INVALID-PROPOSAL (err u109))
+(define-constant ERR-SELF-DELEGATION (err u110))
+(define-constant ERR-INVALID-DELEGATE (err u111))
 
 (define-data-var proposal-counter uint u0)
 (define-data-var voting-period uint u144)
@@ -48,6 +50,11 @@
         vote: bool,
         voting-power: uint,
     }
+)
+
+(define-map delegations
+    principal
+    principal
 )
 
 (define-public (initialize)
@@ -125,7 +132,7 @@
     )
     (let (
             (proposal (unwrap! (map-get? proposals proposal-id) ERR-PROPOSAL-NOT-FOUND))
-            (voter-power (unwrap! (map-get? member-voting-power tx-sender) ERR-NOT-MEMBER))
+            (voter-power (get-effective-voting-power tx-sender))
             (current-block stacks-block-height)
             (vote-key {
                 proposal-id: proposal-id,
@@ -147,6 +154,48 @@
             )
             (map-set proposals proposal-id
                 (merge proposal { votes-against: (+ (get votes-against proposal) voter-power) })
+            )
+        )
+
+        (ok true)
+    )
+)
+
+(define-public (vote-as-delegate
+        (proposal-id uint)
+        (vote-for bool)
+        (delegator principal)
+    )
+    (let (
+            (proposal (unwrap! (map-get? proposals proposal-id) ERR-PROPOSAL-NOT-FOUND))
+            (delegator-power (default-to u0 (map-get? member-voting-power delegator)))
+            (current-block stacks-block-height)
+            (vote-key {
+                proposal-id: proposal-id,
+                voter: delegator,
+            })
+        )
+        (asserts! (default-to false (map-get? members tx-sender)) ERR-NOT-MEMBER)
+        (asserts!
+            (is-eq (default-to tx-sender (map-get? delegations delegator))
+                tx-sender
+            )
+            ERR-INVALID-DELEGATE
+        )
+        (asserts! (is-none (map-get? votes vote-key)) ERR-ALREADY-VOTED)
+        (asserts! (<= current-block (get end-block proposal)) ERR-VOTING-ENDED)
+
+        (map-set votes vote-key {
+            vote: vote-for,
+            voting-power: delegator-power,
+        })
+
+        (if vote-for
+            (map-set proposals proposal-id
+                (merge proposal { votes-for: (+ (get votes-for proposal) delegator-power) })
+            )
+            (map-set proposals proposal-id
+                (merge proposal { votes-against: (+ (get votes-against proposal) delegator-power) })
             )
         )
 
@@ -188,6 +237,26 @@
         (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
         (asserts! (<= new-percentage u100) ERR-INVALID-PROPOSAL)
         (var-set quorum-percentage new-percentage)
+        (ok true)
+    )
+)
+
+(define-public (delegate-voting-power (delegate principal))
+    (begin
+        (asserts! (default-to false (map-get? members tx-sender)) ERR-NOT-MEMBER)
+        (asserts! (default-to false (map-get? members delegate))
+            ERR-INVALID-DELEGATE
+        )
+        (asserts! (not (is-eq tx-sender delegate)) ERR-SELF-DELEGATION)
+        (map-set delegations tx-sender delegate)
+        (ok true)
+    )
+)
+
+(define-public (revoke-delegation)
+    (begin
+        (asserts! (default-to false (map-get? members tx-sender)) ERR-NOT-MEMBER)
+        (map-delete delegations tx-sender)
         (ok true)
     )
 )
@@ -297,4 +366,12 @@
             ),
         })
     )
+)
+
+(define-read-only (get-delegation (delegator principal))
+    (map-get? delegations delegator)
+)
+
+(define-read-only (get-effective-voting-power (member principal))
+    (default-to u0 (map-get? member-voting-power member))
 )
