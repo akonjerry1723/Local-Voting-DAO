@@ -11,8 +11,14 @@
 (define-constant ERR-INVALID-PROPOSAL (err u109))
 (define-constant ERR-SELF-DELEGATION (err u110))
 (define-constant ERR-INVALID-DELEGATE (err u111))
+(define-constant ERR-AMENDMENT-NOT-FOUND (err u112))
+(define-constant ERR-ALREADY-VOTED-AMENDMENT (err u113))
+(define-constant ERR-INSUFFICIENT-AMENDMENT-VOTES (err u114))
+(define-constant ERR-AMENDMENT-ALREADY-APPLIED (err u115))
 
 (define-data-var proposal-counter uint u0)
+(define-data-var amendment-counter uint u0)
+(define-data-var amendment-threshold uint u30)
 (define-data-var voting-period uint u144)
 (define-data-var quorum-percentage uint u51)
 
@@ -55,6 +61,32 @@
 (define-map delegations
     principal
     principal
+)
+
+(define-map amendments
+    uint
+    {
+        proposal-id: uint,
+        proposer: principal,
+        new-title: (optional (string-utf8 100)),
+        new-description: (optional (string-utf8 500)),
+        new-target-contract: (optional (optional principal)),
+        new-function-name: (optional (optional (string-ascii 64))),
+        new-function-args: (optional (optional (buff 2048))),
+        support-votes: uint,
+        applied: bool,
+    }
+)
+
+(define-map amendment-votes
+    {
+        amendment-id: uint,
+        voter: principal,
+    }
+    {
+        support: bool,
+        voting-power: uint,
+    }
 )
 
 (define-public (initialize)
@@ -241,6 +273,15 @@
     )
 )
 
+(define-public (set-amendment-threshold (new-threshold uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+        (asserts! (<= new-threshold u100) ERR-INVALID-PROPOSAL)
+        (var-set amendment-threshold new-threshold)
+        (ok true)
+    )
+)
+
 (define-public (delegate-voting-power (delegate principal))
     (begin
         (asserts! (default-to false (map-get? members tx-sender)) ERR-NOT-MEMBER)
@@ -258,6 +299,130 @@
         (asserts! (default-to false (map-get? members tx-sender)) ERR-NOT-MEMBER)
         (map-delete delegations tx-sender)
         (ok true)
+    )
+)
+
+(define-public (propose-amendment
+        (proposal-id uint)
+        (new-title (optional (string-utf8 100)))
+        (new-description (optional (string-utf8 500)))
+        (new-target-contract (optional (optional principal)))
+        (new-function-name (optional (optional (string-ascii 64))))
+        (new-function-args (optional (optional (buff 2048))))
+    )
+    (let (
+            (amendment-id (+ (var-get amendment-counter) u1))
+            (proposal (unwrap! (map-get? proposals proposal-id) ERR-PROPOSAL-NOT-FOUND))
+            (current-block stacks-block-height)
+        )
+        (asserts! (default-to false (map-get? members tx-sender)) ERR-NOT-MEMBER)
+        (asserts! (<= current-block (get end-block proposal)) ERR-VOTING-ENDED)
+        (asserts! (not (get executed proposal)) ERR-PROPOSAL-EXECUTED)
+        (asserts!
+            (or
+                (is-some new-title)
+                (is-some new-description)
+                (is-some new-target-contract)
+                (is-some new-function-name)
+                (is-some new-function-args)
+            )
+            ERR-INVALID-PROPOSAL
+        )
+
+        (map-set amendments amendment-id {
+            proposal-id: proposal-id,
+            proposer: tx-sender,
+            new-title: new-title,
+            new-description: new-description,
+            new-target-contract: new-target-contract,
+            new-function-name: new-function-name,
+            new-function-args: new-function-args,
+            support-votes: u0,
+            applied: false,
+        })
+
+        (var-set amendment-counter amendment-id)
+        (ok amendment-id)
+    )
+)
+
+(define-public (vote-on-amendment
+        (amendment-id uint)
+        (support bool)
+    )
+    (let (
+            (amendment (unwrap! (map-get? amendments amendment-id) ERR-AMENDMENT-NOT-FOUND))
+            (proposal (unwrap! (map-get? proposals (get proposal-id amendment))
+                ERR-PROPOSAL-NOT-FOUND
+            ))
+            (voter-power (get-effective-voting-power tx-sender))
+            (current-block stacks-block-height)
+            (vote-key {
+                amendment-id: amendment-id,
+                voter: tx-sender,
+            })
+        )
+        (asserts! (default-to false (map-get? members tx-sender)) ERR-NOT-MEMBER)
+        (asserts! (is-none (map-get? amendment-votes vote-key))
+            ERR-ALREADY-VOTED-AMENDMENT
+        )
+        (asserts! (<= current-block (get end-block proposal)) ERR-VOTING-ENDED)
+        (asserts! (not (get applied amendment)) ERR-AMENDMENT-ALREADY-APPLIED)
+
+        (map-set amendment-votes vote-key {
+            support: support,
+            voting-power: voter-power,
+        })
+
+        (if support
+            (begin
+                (map-set amendments amendment-id
+                    (merge amendment { support-votes: (+ (get support-votes amendment) voter-power) })
+                )
+                (ok true)
+            )
+            (ok true)
+        )
+    )
+)
+
+(define-public (apply-amendment (amendment-id uint))
+    (let (
+            (amendment (unwrap! (map-get? amendments amendment-id) ERR-AMENDMENT-NOT-FOUND))
+            (proposal (unwrap! (map-get? proposals (get proposal-id amendment))
+                ERR-PROPOSAL-NOT-FOUND
+            ))
+            (total-voting-power (get-total-voting-power))
+            (threshold-required (/ (* total-voting-power (var-get amendment-threshold)) u100))
+            (current-block stacks-block-height)
+        )
+        (asserts! (default-to false (map-get? members tx-sender)) ERR-NOT-MEMBER)
+        (asserts! (<= current-block (get end-block proposal)) ERR-VOTING-ENDED)
+        (asserts! (not (get applied amendment)) ERR-AMENDMENT-ALREADY-APPLIED)
+        (asserts! (not (get executed proposal)) ERR-PROPOSAL-EXECUTED)
+        (asserts! (>= (get support-votes amendment) threshold-required)
+            ERR-INSUFFICIENT-AMENDMENT-VOTES
+        )
+
+        (let ((updated-proposal (merge proposal {
+                title: (default-to (get title proposal) (get new-title amendment)),
+                description: (default-to (get description proposal)
+                    (get new-description amendment)
+                ),
+                target-contract: (default-to (get target-contract proposal)
+                    (get new-target-contract amendment)
+                ),
+                function-name: (default-to (get function-name proposal)
+                    (get new-function-name amendment)
+                ),
+                function-args: (default-to (get function-args proposal)
+                    (get new-function-args amendment)
+                ),
+            })))
+            (map-set proposals (get proposal-id amendment) updated-proposal)
+            (map-set amendments amendment-id (merge amendment { applied: true }))
+            (ok true)
+        )
     )
 )
 
@@ -374,4 +539,53 @@
 
 (define-read-only (get-effective-voting-power (member principal))
     (default-to u0 (map-get? member-voting-power member))
+)
+
+(define-read-only (get-amendment (amendment-id uint))
+    (map-get? amendments amendment-id)
+)
+
+(define-read-only (get-amendment-vote
+        (amendment-id uint)
+        (voter principal)
+    )
+    (map-get? amendment-votes {
+        amendment-id: amendment-id,
+        voter: voter,
+    })
+)
+
+(define-read-only (get-amendment-counter)
+    (var-get amendment-counter)
+)
+
+(define-read-only (get-amendment-threshold)
+    (var-get amendment-threshold)
+)
+
+(define-read-only (get-amendment-status (amendment-id uint))
+    (let (
+            (amendment (unwrap! (map-get? amendments amendment-id) ERR-AMENDMENT-NOT-FOUND))
+            (proposal (unwrap! (map-get? proposals (get proposal-id amendment))
+                ERR-PROPOSAL-NOT-FOUND
+            ))
+            (total-voting-power (get-total-voting-power))
+            (threshold-required (/ (* total-voting-power (var-get amendment-threshold)) u100))
+            (current-block stacks-block-height)
+        )
+        (ok {
+            amendment-id: amendment-id,
+            proposal-id: (get proposal-id amendment),
+            proposer: (get proposer amendment),
+            support-votes: (get support-votes amendment),
+            threshold-required: threshold-required,
+            can-apply: (and
+                (>= (get support-votes amendment) threshold-required)
+                (not (get applied amendment))
+                (<= current-block (get end-block proposal))
+                (not (get executed proposal))
+            ),
+            applied: (get applied amendment),
+        })
+    )
 )
