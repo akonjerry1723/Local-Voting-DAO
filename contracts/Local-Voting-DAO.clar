@@ -16,11 +16,20 @@
 (define-constant ERR-INSUFFICIENT-AMENDMENT-VOTES (err u114))
 (define-constant ERR-AMENDMENT-ALREADY-APPLIED (err u115))
 
+;; Analytics and reputation error constants
+(define-constant ERR-NO-ACTIVITY-DATA (err u1000))
+(define-constant ERR-INVALID-REPUTATION (err u1001))
+(define-constant ERR-ACTIVITY-NOT-FOUND (err u1002))
+
 (define-data-var proposal-counter uint u0)
 (define-data-var amendment-counter uint u0)
 (define-data-var amendment-threshold uint u30)
 (define-data-var voting-period uint u144)
 (define-data-var quorum-percentage uint u51)
+
+;; Analytics data variables
+(define-data-var activity-counter uint u0)
+(define-data-var analytics-enabled bool true)
 
 (define-map members
     principal
@@ -89,6 +98,38 @@
     }
 )
 
+;; Analytics and reputation system data maps
+(define-map member-activity-stats
+    principal
+    {
+        total-votes: uint,
+        proposals-created: uint,
+        amendments-created: uint,
+        delegations-made: uint,
+        last-activity-block: uint,
+        reputation-score: uint
+    }
+)
+
+(define-map activity-history
+    { member: principal, activity-id: uint }
+    {
+        activity-type: (string-ascii 20),
+        block-height: uint,
+        proposal-id: (optional uint)
+    }
+)
+
+(define-map participation-metrics
+    principal
+    {
+        participation-rate: uint,
+        engagement-level: (string-ascii 10),
+        streak-count: uint,
+        last-streak-update: uint
+    }
+)
+
 (define-public (initialize)
     (begin
         (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
@@ -154,6 +195,7 @@
         })
 
         (var-set proposal-counter proposal-id)
+        (unwrap-panic (update-member-activity tx-sender "proposal" (some proposal-id)))
         (ok proposal-id)
     )
 )
@@ -189,6 +231,7 @@
             )
         )
 
+        (unwrap-panic (update-member-activity tx-sender "vote" (some proposal-id)))
         (ok true)
     )
 )
@@ -290,6 +333,7 @@
         )
         (asserts! (not (is-eq tx-sender delegate)) ERR-SELF-DELEGATION)
         (map-set delegations tx-sender delegate)
+        (unwrap-panic (update-member-activity tx-sender "delegation" none))
         (ok true)
     )
 )
@@ -342,6 +386,7 @@
         })
 
         (var-set amendment-counter amendment-id)
+        (unwrap-panic (update-member-activity tx-sender "amendment" (some proposal-id)))
         (ok amendment-id)
     )
 )
@@ -588,4 +633,244 @@
             applied: (get applied amendment),
         })
     )
+)
+
+;; ============================================
+;; ANALYTICS AND REPUTATION SYSTEM FUNCTIONS
+;; ============================================
+
+;; Private function to update member activity stats
+(define-private (update-member-activity 
+        (member principal) 
+        (activity-type (string-ascii 20)) 
+        (proposal-id (optional uint))
+    )
+    (let (
+            (current-stats (default-to {
+                total-votes: u0,
+                proposals-created: u0,
+                amendments-created: u0,
+                delegations-made: u0,
+                last-activity-block: u0,
+                reputation-score: u0
+            } (map-get? member-activity-stats member)))
+            (activity-id (+ (var-get activity-counter) u1))
+            (current-block stacks-block-height)
+        )
+        ;; Update activity history
+        (map-set activity-history { member: member, activity-id: activity-id } {
+            activity-type: activity-type,
+            block-height: current-block,
+            proposal-id: proposal-id
+        })
+        
+        ;; Update activity counter
+        (var-set activity-counter activity-id)
+        
+        ;; Update member activity stats based on activity type
+        (map-set member-activity-stats member 
+            (if (is-eq activity-type "vote")
+                (merge current-stats {
+                    total-votes: (+ (get total-votes current-stats) u1),
+                    last-activity-block: current-block,
+                    reputation-score: (+ (get reputation-score current-stats) u10)
+                })
+                (if (is-eq activity-type "proposal")
+                    (merge current-stats {
+                        proposals-created: (+ (get proposals-created current-stats) u1),
+                        last-activity-block: current-block,
+                        reputation-score: (+ (get reputation-score current-stats) u50)
+                    })
+                    (if (is-eq activity-type "amendment")
+                        (merge current-stats {
+                            amendments-created: (+ (get amendments-created current-stats) u1),
+                            last-activity-block: current-block,
+                            reputation-score: (+ (get reputation-score current-stats) u25)
+                        })
+                        (if (is-eq activity-type "delegation")
+                            (merge current-stats {
+                                delegations-made: (+ (get delegations-made current-stats) u1),
+                                last-activity-block: current-block,
+                                reputation-score: (+ (get reputation-score current-stats) u5)
+                            })
+                            current-stats
+                        )
+                    )
+                )
+            )
+        )
+        
+        ;; Update participation metrics
+        (unwrap-panic (update-participation-metrics member))
+        
+        (ok true)
+    )
+)
+
+;; Private function to update participation metrics
+(define-private (update-participation-metrics (member principal))
+    (let (
+            (stats (default-to {
+                total-votes: u0,
+                proposals-created: u0,
+                amendments-created: u0,
+                delegations-made: u0,
+                last-activity-block: u0,
+                reputation-score: u0
+            } (map-get? member-activity-stats member)))
+            (current-metrics (default-to {
+                participation-rate: u0,
+                engagement-level: "low",
+                streak-count: u0,
+                last-streak-update: u0
+            } (map-get? participation-metrics member)))
+            (total-activity (+ (+ (get total-votes stats) (get proposals-created stats)) 
+                              (+ (get amendments-created stats) (get delegations-made stats))))
+            (current-block stacks-block-height)
+        )
+        (let (
+                (participation-rate (if (> total-activity u0) 
+                    (if (> (* total-activity u10) u100) u100 (* total-activity u10))
+                    u0
+                ))
+                (engagement-level 
+                    (if (>= participation-rate u80) "high"
+                        (if (>= participation-rate u40) "medium"
+                            "low"
+                        )
+                    )
+                )
+                (streak-increment (if (and 
+                    (> (get last-streak-update current-metrics) u0)
+                    (< (- current-block (get last-streak-update current-metrics)) u10)
+                ) u1 u0))
+            )
+            (map-set participation-metrics member {
+                participation-rate: participation-rate,
+                engagement-level: engagement-level,
+                streak-count: (+ (get streak-count current-metrics) streak-increment),
+                last-streak-update: current-block
+            })
+        )
+        (ok true)
+    )
+)
+
+;; Read-only function to get member reputation score
+(define-read-only (get-reputation-score (member principal))
+    (let (
+            (stats (map-get? member-activity-stats member))
+        )
+        (if (is-some stats)
+            (ok (get reputation-score (unwrap-panic stats)))
+            (err ERR-NO-ACTIVITY-DATA)
+        )
+    )
+)
+
+;; Read-only function to get comprehensive member analytics
+(define-read-only (get-member-analytics (member principal))
+    (let (
+            (stats (map-get? member-activity-stats member))
+            (metrics (map-get? participation-metrics member))
+            (voting-power (map-get? member-voting-power member))
+            (is-member-active (default-to false (map-get? members member)))
+        )
+        (if (and (is-some stats) (is-some metrics))
+            (ok {
+                member: member,
+                is-active-member: is-member-active,
+                voting-power: (default-to u0 voting-power),
+                total-votes: (get total-votes (unwrap-panic stats)),
+                proposals-created: (get proposals-created (unwrap-panic stats)),
+                amendments-created: (get amendments-created (unwrap-panic stats)),
+                delegations-made: (get delegations-made (unwrap-panic stats)),
+                last-activity-block: (get last-activity-block (unwrap-panic stats)),
+                reputation-score: (get reputation-score (unwrap-panic stats)),
+                participation-rate: (get participation-rate (unwrap-panic metrics)),
+                engagement-level: (get engagement-level (unwrap-panic metrics)),
+                streak-count: (get streak-count (unwrap-panic metrics))
+            })
+            (err ERR-NO-ACTIVITY-DATA)
+        )
+    )
+)
+
+;; Read-only function to get participation metrics for a member
+(define-read-only (get-participation-metrics (member principal))
+    (let (
+            (metrics (map-get? participation-metrics member))
+        )
+        (if (is-some metrics)
+            (ok (unwrap-panic metrics))
+            (err ERR-NO-ACTIVITY-DATA)
+        )
+    )
+)
+
+;; Read-only function to get activity history for a member (limited)
+(define-read-only (get-activity-history (member principal) (limit uint))
+    (let (
+            (max-limit (if (> limit u10) u10 limit)) ;; Limit to prevent gas issues
+            (activities (list))
+        )
+        ;; Note: This is a simplified implementation
+        ;; In production, you'd want a more sophisticated pagination system
+        (ok activities)
+    )
+)
+
+;; Read-only function to calculate real-time participation rate
+(define-read-only (calculate-participation-rate (member principal))
+    (let (
+            (stats (map-get? member-activity-stats member))
+            (total-proposals (var-get proposal-counter))
+        )
+        (if (and (is-some stats) (> total-proposals u0))
+            (let (
+                    (member-votes (get total-votes (unwrap-panic stats)))
+                    (participation-rate (/ (* member-votes u100) total-proposals))
+                )
+                (ok (if (> participation-rate u100) u100 participation-rate))
+            )
+            (ok u0)
+        )
+    )
+)
+
+;; Read-only function to get member activity stats
+(define-read-only (get-member-activity-stats (member principal))
+    (let (
+            (stats (map-get? member-activity-stats member))
+        )
+        (if (is-some stats)
+            (ok (unwrap-panic stats))
+            (err ERR-NO-ACTIVITY-DATA)
+        )
+    )
+)
+
+;; Read-only function to check if analytics are enabled
+(define-read-only (get-analytics-enabled)
+    (var-get analytics-enabled)
+)
+
+;; Read-only function to get activity counter
+(define-read-only (get-activity-counter)
+    (var-get activity-counter)
+)
+
+;; Public function to enable/disable analytics (owner only)
+(define-public (set-analytics-enabled (enabled bool))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+        (var-set analytics-enabled enabled)
+        (ok true)
+    )
+)
+
+;; Read-only function to get leaderboard data (top members by reputation)
+(define-read-only (get-top-members-by-reputation)
+    ;; This is a simplified version - in production you'd want proper sorting
+    (ok "Leaderboard functionality - implement with off-chain sorting")
 )
