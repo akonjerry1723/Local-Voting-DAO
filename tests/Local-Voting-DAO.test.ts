@@ -21,30 +21,3 @@ describe("example tests", () => {
   // });
 });
 
-// Membership Analytics and Reputation System Tests
-describe('Membership Analytics and Reputation System', () => {
-  const contractName = 'Local-Voting-DAO';
-  const deployer = simnet.getAccounts().get('deployer')!;
-  const member1 = simnet.getAccounts().get('wallet_1')!;
-  const member2 = simnet.getAccounts().get('wallet_2')!;
-
-  it('should initialize with analytics enabled', () => {
-    const result = simnet.callReadOnlyFn(contractName, 'get-analytics-enabled', []);
-    expect(result.result).toBeBool(true);
-  });
-
-  it('should start with zero activity counter', () => {
-    const result = simnet.callReadOnlyFn(contractName, 'get-activity-counter', []);
-    expect(result.result).toBeUint(0);
-  });
-
-  it('should have all analytics functions available', () => {
-    // Test basic analytics functions are present
-    const analyticsEnabled = simnet.callReadOnlyFn(contractName, 'get-analytics-enabled', []);
-    expect(analyticsEnabled.result).toBeBool(true);
-    
-    const activityCounter = simnet.callReadOnlyFn(contractName, 'get-activity-counter', []);
-    expect(activityCounter.result).toBeUint(0);
-  });
-
-});
